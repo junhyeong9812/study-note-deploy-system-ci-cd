@@ -59,7 +59,7 @@ Go 배포 서버 — **단일 바이너리, `.env`의 MODE로 master/agent 전�
 
 - **싣는 호출**: 들어온 요청 때문에 부르는 호출(마스터의 git 조회 중계 → 에이전트)에는 판정을 지난 그 요청의 추적 ID 를 싣는다. **들어온 요청 없이 스스로 시작하는 호출** — 배포의 진행(마스터 → 에이전트 — 409 로 다시 부르는 것도) · 알림 서버로 보내기 · 배포 중 서비스의 헬스 · nginx 의 자리 확인 · 정리 알림 — 에는 호출마다 새 32자를 싣는다(본문의 `request_id` 는 일의 ID 그대로. 헬스 · 자리 확인 · 정리 알림에는 잇는 줄이 없다. 알림을 보내지 못한 줄은 지금처럼 부른 쪽이 준 ID 로 남는다).
 - **싣지 않는 호출**: Docker API(유닉스 소켓) · git 명령(GitHub 로 가는 `fetch`) · Redis.
-- **부른 쪽의 이름 `X-Caller-Service`**(통신 규약 §2.2): 위 "싣는 호출" 모두에 마스터는 `ci-master` · 에이전트는 `ci-agent` 를 하나 싣는다(코드의 상수 — `SERVER_NAME` 등 설정 · 들어온 요청의 값을 옮기지 않는다 · 인증에 쓰지 않는다). 규약 §2.1 의 목록에 없고 앞에 nginx 가 없는 Claude 실행 자리(`claude`)의 배포 헬스에는 싣지 않는다(요청 ID 는 싣는다). 싣지 않는 호출은 위와 같다.
+- **부른 쪽의 이름 `X-Caller-Service`**(통신 규약 §2.2): 위 "싣는 호출" 모두에 마스터는 `ci-master` · 에이전트는 `ci-agent` 를 하나 싣는다(코드의 상수 — `SERVER_NAME` 등 설정 · 들어온 요청의 값을 옮기지 않는다 · 인증에 쓰지 않는다). 규약 §2.1 의 목록에 없고 앞에 nginx 가 없는 Claude 실행 자리(`claude`) · 실습 채점 러너(`runner`)의 배포 헬스에는 싣지 않는다(요청 ID 는 싣는다). 싣지 않는 호출은 위와 같다.
 - 일의 ID 를 만드는 꼴(`req-<나노초 16진수>`) · 멱등 · 저장 · 조회 · 실패 출력의 파일 이름 · 인증은 그대로다. 설정은 더하지 않는다.
 
 ## 마스터 · 에이전트가 쓰는 접속 줄 (통신 규약 §3.4)
@@ -158,9 +158,10 @@ master 에는 저장소가 없다. master 가 입력을 검사한 뒤 그 서비
 
 ## 배포 대상
 
-서비스 이름은 `front` · `backend` · `llm` · `alert` · `observe` · `admin` · `claude` 의 고정 열거다(master 의 허용 목록 · agent 의 설정 이름 — 정확히 그 이름만 받는다). master 는 `AGENT_URL_<이름>` 이 있는 서비스만 받는다.
+서비스 이름은 `front` · `backend` · `llm` · `alert` · `observe` · `admin` · `claude` · `runner` 의 고정 열거다(master 의 허용 목록 · agent 의 설정 이름 — 정확히 그 이름만 받는다). master 는 `AGENT_URL_<이름>` 이 있는 서비스만 받는다.
 
 - `claude` — Claude 실행 자리(`study-note-deploy-system-claude`). compose 서비스 `claude-runner` · **단일 컨테이너**(무중단 배포가 아니다 — 교체하는 몇 초 동안 답하지 않는다). 헬스는 그 서버의 LAN 주소 `:15200/health`(실행 자리는 15200 을 `BIND_ADDR` 에만 연다 — `127.0.0.1` 로는 닿지 않는다). 헬스가 200 이 아니면 `cd_health` 로 실패하고 되돌리지 않는다 — **구독 토큰이 그 서버의 실행 자리 `.env` 에 없으면 헬스가 503 이라 첫 배포가 실패한다**(첫 배포 전에 토큰을 둔다). 운영 설정에 둘 것 넷: master 의 `AGENT_URL_CLAUDE`(backend 와 같은 서버의 agent) · 그 agent 의 `DEPLOY_DIR_CLAUDE` · `DEPLOY_SVC_CLAUDE=claude-runner` · `DEPLOY_HEALTH_CLAUDE`(`.env.example` 의 claude 묶음). agent 의 compose 가 그 저장소 폴더를 붙인다(`docker-compose.yml`).
+- `runner` — 실습 채점 러너(`study-note-deploy-system-runner`). compose 서비스 `runner` · **단일 컨테이너**(`claude` 와 같은 방식 — 교체하는 동안 답하지 않는다). 헬스는 그 서버의 LAN 주소 `:17100/health`(러너는 17100 을 `BIND_ADDR` 에만 연다 — `127.0.0.1` 로는 닿지 않는다). 헬스가 200 이 아니면 `cd_health` 로 실패하고 되돌리지 않는다. 도는 채점이 있으면 내려갈 때 90초까지 걸린다(`stop_grace_period`). 제출 코드를 돌리는 이미지 `runner-python:1` 은 이 배포가 다시 만들지 않는다 — `images/python` 이 바뀌면 그 서버에서 손으로 `docker build -t runner-python:1 images/python`. 상태 폴더 `./data`(uid 10100)와 `.env` 는 첫 배포 전에 그 서버에 둔다. 운영 설정에 둘 것 넷: master 의 `AGENT_URL_RUNNER`(backend 와 같은 서버의 agent) · 그 agent 의 `DEPLOY_DIR_RUNNER` · `DEPLOY_SVC_RUNNER=runner` · `DEPLOY_HEALTH_RUNNER`(`.env.example` 의 runner 묶음). agent 의 compose 가 그 저장소 폴더를 붙인다(`docker-compose.yml`).
 
 ## 대상 repo가 지켜야 할 것
 

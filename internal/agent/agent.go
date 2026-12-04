@@ -58,7 +58,7 @@ type Agent struct {
 
 // servicesOutsideCallerProtocol — 규약 2.1 의 서비스 목록에 없고 앞에 nginx 가 없는 서비스 — 서비스를 더할 때 여기에 넣을지 본다.
 // 이 서비스의 배포 헬스(DEPLOY_HEALTH_<SVC>)에는 X-Caller-Service 를 싣지 않는다.
-var servicesOutsideCallerProtocol = []string{"claude"}
+var servicesOutsideCallerProtocol = []string{"claude", "runner"}
 
 func New(logger *shared.Logger) *Agent {
 	directories := map[string]string{}
@@ -68,7 +68,7 @@ func New(logger *shared.Logger) *Agent {
 	modes := map[string]string{}
 	slotHealthURLs := map[string]map[string]string{}
 	slotDrainURLs := map[string]map[string]string{}
-	for _, service := range []string{"front", "backend", "llm", "alert", "observe", "admin", "claude"} {
+	for _, service := range []string{"front", "backend", "llm", "alert", "observe", "admin", "claude", "runner"} {
 		if directory := os.Getenv("DEPLOY_DIR_" + strings.ToUpper(service)); directory != "" {
 			directories[service] = directory
 		}
