@@ -69,7 +69,7 @@ func TestAgentReadsRunnerTestContextWhenSet(t *testing.T) {
 }
 
 func TestRunnerIntegrationRunsTestThenBuildsImage(t *testing.T) {
-	recorded := &recordedCommands{runningImage: "runner:" + runningSha}
+	recorded := &recordedCommands{runningImage: "runner-app:" + runningSha} // compose 서비스는 runner, 이미지는 runner-app
 	recorder := postService(newRunnerAgent(t, recorded), "/agent/ci", "runner")
 	if recorder.Code != 200 {
 		t.Fatalf("CI 성공이어야 한다: %d %s", recorder.Code, recorder.Body.String())
@@ -89,7 +89,7 @@ func TestRunnerIntegrationRunsTestThenBuildsImage(t *testing.T) {
 }
 
 func TestRunnerDeliveryReplacesSingleContainerAndChecksHealthOn17100(t *testing.T) {
-	recorded := &recordedCommands{runningImage: "runner:" + requestSha, imageListing: strings.Join([]string{
+	recorded := &recordedCommands{runningImage: "runner-app:" + requestSha, imageListing: strings.Join([]string{
 		"2026-12-04 16:00:00 +0900 KST\t" + requestSha,
 		"2026-12-04 15:00:00 +0900 KST\taaaaaaa5", "2026-12-04 14:00:00 +0900 KST\taaaaaaa4", "2026-12-04 13:00:00 +0900 KST\taaaaaaa3",
 		"2026-12-04 12:00:00 +0900 KST\taaaaaaa2", "2026-12-04 11:00:00 +0900 KST\taaaaaaa1",
@@ -110,8 +110,12 @@ func TestRunnerDeliveryReplacesSingleContainerAndChecksHealthOn17100(t *testing.
 	if recorded.has("upstream") || recorded.has("nginx") || recorded.has("runner-blue") {
 		t.Fatalf("두 자리 방식의 명령이 섞였다:\n%s", strings.Join(recorded.lines, "\n"))
 	}
-	if !recorded.has("docker rmi runner:aaaaaaa1") {
-		t.Fatalf("성공 뒤 오래된 판 이미지를 지운다(최근 5개):\n%s", strings.Join(recorded.lines, "\n"))
+	// 옛 이미지 정리는 서비스 이름(runner)이 아니라 도는 컨테이너의 이미지 이름(runner-app)으로 돈다
+	if !recorded.has("docker images runner-app --format") || recorded.has("docker images runner --format") {
+		t.Fatalf("이미지 목록은 도는 컨테이너의 이미지 이름 runner-app 으로 부른다:\n%s", strings.Join(recorded.lines, "\n"))
+	}
+	if !recorded.has("docker rmi runner-app:aaaaaaa1") || recorded.has("docker rmi runner:") {
+		t.Fatalf("성공 뒤 오래된 판 이미지를 runner-app 이름으로 지운다(최근 5개):\n%s", strings.Join(recorded.lines, "\n"))
 	}
 }
 

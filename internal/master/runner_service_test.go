@@ -33,7 +33,18 @@ type runnerAgentServer struct {
 	failBody string
 }
 
-func newRunnerAgentServer(t *testing.T) *runnerAgentServer {
+// newRunnerAgentServer — runner 의 agent 대역과 llm 의 agent 대역을 서로 다른 서버로 띄운다.
+// 둘을 가르므로 runner 의 배포가 AGENT_URL_RUNNER 가 아닌 다른 서비스의 agent 로 가면 runner 쪽 기록이 비고 llm 쪽에 남는다.
+// 설정하는 서비스는 runner · llm 둘뿐이다 — 조회 테스트가 상태의 서비스 목록을 "llm,runner" 로 본다.
+func newRunnerAgentServer(t *testing.T) (runnerAgent *runnerAgentServer, llmAgent *runnerAgentServer) {
+	runnerAgent, runnerURL := startRecordingAgentServer(t)
+	llmAgent, llmURL := startRecordingAgentServer(t)
+	t.Setenv("AGENT_URL_RUNNER", runnerURL)
+	t.Setenv("AGENT_URL_LLM", llmURL)
+	return runnerAgent, llmAgent
+}
+
+func startRecordingAgentServer(t *testing.T) (*runnerAgentServer, string) {
 	agent := &runnerAgentServer{}
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		var payload struct {
@@ -53,9 +64,7 @@ func newRunnerAgentServer(t *testing.T) *runnerAgentServer {
 		shared.WriteOK(writer, map[string]any{"took_ms": 1})
 	}))
 	t.Cleanup(server.Close)
-	t.Setenv("AGENT_URL_RUNNER", server.URL)
-	t.Setenv("AGENT_URL_LLM", server.URL)
-	return agent
+	return agent, server.URL
 }
 
 func (agent *runnerAgentServer) called() string {
@@ -69,15 +78,18 @@ func submitRunner(master *Master, requestID string) *httptest.ResponseRecorder {
 }
 
 func TestRunnerSubmissionIsAcceptedAndDeployed(t *testing.T) {
-	agent := newRunnerAgentServer(t)
+	runnerAgent, llmAgent := newRunnerAgentServer(t)
 	master := newTestMaster(t)
 	requireExactResponse(t, submitRunner(master, "gh-r1-1"), http.StatusAccepted,
 		`{"data":{"request_id":"gh-r1-1","service":"runner","state":"accepted"},"success":true}`)
 	if deployment := waitSettled(t, master, "gh-r1-1"); deployment.State != StateSucceeded || deployment.Service != "runner" || deployment.CommitSha != workflowSha {
 		t.Fatalf("runner 의 배포가 성공으로 끝나야 한다: %+v", deployment)
 	}
-	if agent.called() != "runner/agent/ci,runner/agent/cd" {
-		t.Fatalf("runner 의 agent 에 CI 다음 CD 를 불러야 한다: %s", agent.called())
+	if runnerAgent.called() != "runner/agent/ci,runner/agent/cd" {
+		t.Fatalf("AGENT_URL_RUNNER 의 agent 에 CI 다음 CD 를 불러야 한다: %q", runnerAgent.called())
+	}
+	if llmAgent.called() != "" {
+		t.Fatalf("runner 의 배포가 다른 서비스(llm)의 agent 에 닿았다: %q", llmAgent.called())
 	}
 }
 
@@ -141,7 +153,7 @@ func TestRunnerAppearsInLookupsLikeOtherServices(t *testing.T) {
 
 func TestRunnerFailedDeploymentMasksSecretLines(t *testing.T) {
 	alerts := newAlertRecorder(t, http.StatusAccepted)
-	agent := newRunnerAgentServer(t)
+	agent, _ := newRunnerAgentServer(t)
 	secretValue, settingsSecretValue := "Wv7q"+strings.Repeat("Rk9z", 8), "Pm4x"+strings.Repeat("Ty2u", 8) // 시험용 가짜 값
 	agent.failPath = "/agent/ci"
 	agent.failBody = failureBody("ci_test", "env RUNNER_SECRET="+secretValue+"\nRUNNER_SETTINGS_SECRET="+settingsSecretValue+"\nFAILED tests/test_grading.py")
