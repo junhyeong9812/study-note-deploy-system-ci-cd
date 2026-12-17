@@ -15,7 +15,7 @@ concurrency:
 jobs:
   test:                  # 이 이름이 main 보호 규칙의 필수 검사 이름이다 · 바꾸면 규칙도 함께 바꾼다
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
