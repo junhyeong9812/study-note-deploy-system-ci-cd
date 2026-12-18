@@ -166,7 +166,15 @@ func TestPanicAndStallDoNotStopCyclesOrDeployments(t *testing.T) {
 	harness := startedHarness(t, nginx)
 	harness.collector.readDeadline = 2 * time.Second
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Run 은 주기를 기다리지 않는다 — 붙잡힌 주기를 끊고 그 주기가 읽은 자리 파일을 다 쓴 뒤에 임시 폴더를 지우게 한다
+	t.Cleanup(func() {
+		cancel()
+		waitFor(t, func() bool {
+			harness.collector.mutex.Lock()
+			defer harness.collector.mutex.Unlock()
+			return !harness.collector.inFlight
+		})
+	})
 	ticks := make(chan time.Time)
 	go harness.collector.Run(ctx, ticks)
 
