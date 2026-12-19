@@ -166,9 +166,27 @@ func TestPanicAndStallDoNotStopCyclesOrDeployments(t *testing.T) {
 	harness := startedHarness(t, nginx)
 	harness.collector.readDeadline = 2 * time.Second
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	ticks := make(chan time.Time)
-	go harness.collector.Run(ctx, ticks)
+	runDone := make(chan struct{})
+	// Run 은 주기를 기다리지 않는다 — 붙잡힌 주기를 끊고 그 주기가 읽은 자리 파일을 다 쓴 뒤에 임시 폴더를 지우게 한다
+	t.Cleanup(func() {
+		cancel()
+		// 받은 tick 의 주기를 아직 시작하지 않았을 수 있다 — Run 이 돌아온 뒤에는 새 주기가 시작되지 않는다
+		select {
+		case <-runDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Run 이 돌아오지 않는다")
+		}
+		waitFor(t, func() bool {
+			harness.collector.mutex.Lock()
+			defer harness.collector.mutex.Unlock()
+			return !harness.collector.inFlight
+		})
+	})
+	go func() {
+		defer close(runDone)
+		harness.collector.Run(ctx, ticks)
+	}()
 
 	harness.stream.set(func(stream *fakeTrafficStream) { stream.panicNow = true })
 	harness.advance(30 * time.Second)
@@ -187,6 +205,15 @@ func TestPanicAndStallDoNotStopCyclesOrDeployments(t *testing.T) {
 		t.Fatalf("통신 수집이 붙잡혀도 배포 경로는 그대로: %d", recorder.Code)
 	}
 	waitFor(t, func() bool { return harness.collector.Health().SkippedCycles == 1 })
+	// 건너뜀은 센 뒤 뮤텍스 밖에서 로그를 적는다 — 그 로그가 적힐 때까지 기다린다(글은 아래에서 본다)
+	waitFor(t, func() bool {
+		for _, line := range harness.logs.snapshot() {
+			if strings.HasPrefix(line.message, "traffic cycle skipped:") {
+				return true
+			}
+		}
+		return false
+	})
 	messages := []string{}
 	for _, line := range harness.logs.snapshot() {
 		messages = append(messages, line.message)
