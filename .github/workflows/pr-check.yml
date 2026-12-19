@@ -1,0 +1,26 @@
+name: pr-check
+# main 을 향한 PR 에서 배포 때와 같은 테스트를 돈다 — 실패하면 빨간불
+on:
+  pull_request:          # 열림 · 새 push · 다시 열림 · 고침 (pull_request_target 은 쓰지 않는다 — fork 의 PR 에 비밀값 · 쓰기 토큰을 주지 않는다)
+    # edited: PR 의 대상 브랜치를 나중에 main 으로 바꾼 때에도 돈다(기본 종류에는 없어 필수 검사가 보고되지 않는다).
+    # 제목 · 본문을 고칠 때에도 다시 돌지만 같은 PR 의 앞선 실행을 취소하므로 결과는 같다
+    types: [opened, synchronize, reopened, edited]
+    branches: [main]
+    # paths 필터를 걸지 않는다 — 필수 검사가 건너뛰어지면 그 PR 의 병합이 영원히 기다린다
+permissions:
+  contents: read
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number }}   # 같은 PR 의 새 push 가 앞선 실행을 취소한다
+  cancel-in-progress: true
+jobs:
+  test:                  # 이 이름이 main 보호 규칙의 필수 검사 이름이다 · 바꾸면 규칙도 함께 바꾼다
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # agent 가 다른 저장소를 배포할 때 도는 ci_test 와 같은 꼴의 명령이다
+      # (internal/agent/pipeline.go 의 `docker build --target test <testContext>` 를 기본값 `.` 으로 쓴 꼴 · ci-cd 자신은 agent 로 배포하지 않아 이 검사가 테스트가 도는 유일한 곳이다)
+      - name: docker build --target test .
+        run: docker build --target test .
