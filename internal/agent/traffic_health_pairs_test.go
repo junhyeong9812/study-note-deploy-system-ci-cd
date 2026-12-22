@@ -255,6 +255,9 @@ func TestHealthCallerPairDoesNotChangeRequestNumbers(t *testing.T) {
 	if health.Count != 2 || health.Status["2xx"] != 1 || health.Status["5xx"] != 1 || health.MaxMs != nil || fmt.Sprint(health.Buckets) != fmt.Sprint(make([]int64, 20)) {
 		t.Errorf("health 묶음: 수 2 · 2xx 1 · 5xx 1 · 분포 0 · max_ms null: %+v", *health)
 	}
+	if len(with.Requests) != 3 {
+		t.Fatalf("보통 요청 셋의 요청별 줄이 셋이어야 한다: %d줄 %+v", len(with.Requests), with.Requests)
+	}
 	if !reflect.DeepEqual(without.Requests, with.Requests) {
 		t.Errorf("헬스 줄이 요청별 줄을 바꿨다:\n전 %+v\n후 %+v", without.Requests, with.Requests)
 	}
