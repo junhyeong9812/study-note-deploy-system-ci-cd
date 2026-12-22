@@ -14,7 +14,7 @@ package agent
 //     status 가 정수 글자 100~599 밖 · request_time 이 `^[0-9]+\.[0-9]{3}$` 밖 · upstream_time · upstream_status 가 검사 도구의 꼴 밖 ·
 //     upstream_status 가 128자를 넘음(관측 서버) · slot 이 blue · green · "" 밖 · bytes_sent 가 0 이상 정수 글자가 아님.
 //     (검사 도구의 "줄에 ? · 주소 꼴이 있다"는 unparsed 가 아니다 — 경로 필터로 요청별 줄에서만 뺀다.)
-//   - 갈래: health(caller 가 alert · ci-agent · method 가 GET · HEAD · path 가 그 서비스의 헬스 경로와 정확히 같음) → stream(그 서비스의 (method, path)) → request.
+//   - 갈래: health(method 가 GET · HEAD 이고, caller 가 alert · ci-agent · loopback 이며 path 가 그 서비스의 헬스 경로와 정확히 같거나 (caller · service · path) 가 trafficHealthCallersByService 의 쌍) → stream(그 서비스의 (method, path)) → request.
 //     edge 처럼 경로표에 없는 서비스는 request.
 //   - 값: end_ms · duration_ms · upstream_ms 는 글자에서 소수점을 뺀 정수(부동소수 곱셈 금지) · upstream_ms 는 `,` · `:` 로 나눈 조각의 합(`-` · "" 조각은 건너뜀,
 //     없으면 null) · upstream_status · slot 은 "" · "-" 면 null.
