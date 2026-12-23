@@ -416,3 +416,25 @@ func TestTimeReversalIsCountedOnlyAfterTheCursorIsWritten(t *testing.T) {
 		t.Fatalf("역전 앞의 줄은 한 번 · 역전은 그 항목에 드러난다: lines %d · %v", lines, decodeTrafficBody(t, harness.item(1)).Missing)
 	}
 }
+
+// 불변식 1 · 4 — 도커의 since 는 같은 시각을 포함한다: 역전 앞의 줄이 until 과 같은 시각이어도 그 줄과 그 역전을 다음 주기에 다시 세지 않는다.
+func TestLineExactlyAtUntilBeforeTheTimeReversalIsCountedOnce(t *testing.T) {
+	defer failOnPanic(t)
+	harness := startedHarness(t, nginx)
+	harness.docker.writeRaw(nginx, reversalAt(28*time.Second), reversalLine("req-at-until", 0)) // 첫 주기의 until 과 같다
+	harness.docker.writeRaw(nginx, reversalAt(3*time.Second), reversalLine("req-reversed", 1))
+	harness.advance(30 * time.Second)
+	harness.cycle()
+	if position := cursorPosition(t, harness, nginx); position != (trafficPosition{dockerTimestamp(reversalAt(28*time.Second) + 1), 0}) {
+		t.Fatalf("센 줄의 시각이 until 이면 자리 = until + 1ns: %+v", position)
+	}
+	harness.docker.writeRaw(nginx, reversalAt(40*time.Second), reversalLine("req-new", 2))
+	harness.advance(30 * time.Second)
+	harness.cycle()
+	if second := decodeTrafficBody(t, harness.item(2)); len(second.Missing) != 0 || strings.Join(requestIDs(t, harness.item(2)), ",") != "req-new" {
+		t.Fatalf("다음 주기는 새 줄만 읽는다: %v · %v", second.Missing, requestIDs(t, harness.item(2)))
+	}
+	if lines, reversals := totalLines(t, harness.stream.items()), harness.collector.Health().TimeReversals; lines != 2 || reversals != 1 {
+		t.Fatalf("줄마다 한 번 · 역전도 한 번: lines %d · time_reversals %d", lines, reversals)
+	}
+}

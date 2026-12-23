@@ -854,7 +854,7 @@ type trafficRead struct {
 	to                logPosition
 	anchored          bool
 	more              bool // 상한에서 멈췄다 — 이어 읽을 것이 남았다
-	reversed          bool // 시각이 거꾸로 간 프레임을 만났다 — units 는 그 앞까지 · to 는 (until, 0)
+	reversed          bool // 시각이 거꾸로 간 프레임을 만났다 — units 는 그 앞까지 · to 는 (until, 0), 센 줄의 시각이 until 이면 (until + 1ns, 0)
 }
 
 type trafficFrame struct {
@@ -1004,6 +1004,7 @@ func (assembler *trafficLineAssembler) closeGroup() {
 // readContainer — 컨테이너 하나를 읽은 자리부터 until 까지 읽는다. 오류면 그 컨테이너는 unreadable(자리 그대로).
 // 시각이 거꾸로 간 프레임을 만나면 오류가 아니다: 그 앞까지의 줄을 돌려주고 다음 자리를 (until, 0) · anchored 아님으로 둔다(reversed).
 // 자리를 그대로 두면 도커가 같은 줄을 다시 줘 다음 주기도 같은 곳에서 멈춘다. 역전부터 until 까지의 줄은 잃는다.
+// 이미 센 줄의 시각이 until 과 같을 때만 (until + 1ns, 0) 으로 둔다 — 같은 줄과 같은 역전을 다시 세지 않는다.
 func (collector *TrafficCollector) readContainer(ctx context.Context, container trafficCursorContainerState, until int64) (trafficRead, error) {
 	result := trafficRead{}
 	id, err := collector.inspectContainerID(ctx, container.name)
@@ -1108,7 +1109,11 @@ func (collector *TrafficCollector) readContainer(ctx context.Context, container 
 		result.to, result.anchored = assembler.units[count-1].end, true
 	}
 	if result.reversed {
-		result.to, result.anchored = logPosition{nanoseconds: until}, false // anchored 면 다음 주기가 헛 rotated 를 낸다
+		next := until
+		if assembler.groupTime == until { // 마지막으로 읽은 묶음의 시각 — since 는 같은 시각을 포함하므로 그 줄과 뒤의 거꾸로 간 줄을 다시 받지 않게 한다
+			next++
+		}
+		result.to, result.anchored = logPosition{nanoseconds: next}, false // anchored 면 다음 주기가 헛 rotated 를 낸다
 	}
 	return result, nil
 }
