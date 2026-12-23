@@ -15,6 +15,7 @@ package agent
 // TestUnreadableContainersKeepTheirPosition(Id 확인 404 · 500 · logs 404 · 500 · 501 · 기한 · 깨진 머리 · 프레임 가운데 끊김)이 본다.
 
 import (
+	"encoding/json"
 	"sort"
 	"strings"
 	"testing"
@@ -293,7 +294,29 @@ func TestLinesBeforeTheTimeReversalSurviveTheSegmentLimit(t *testing.T) {
 	writeLines(harness, nginx, 5*time.Second, distinctCellLines(70, 0))
 	harness.docker.writeRaw(nginx, reversalAt(3*time.Second), reversalLine("req-reversed", 0))
 	harness.advance(30 * time.Second)
+	var written []trafficCursorFile // 이 주기에 파일에 적은 것의 차례(항목마다 written · sent)
+	harness.setCursorWriteFault(func(content []byte) error {
+		var file trafficCursorFile
+		if err := json.Unmarshal(content, &file); err != nil {
+			return err
+		}
+		written = append(written, file)
+		return nil
+	})
 	harness.cycle()
+	if items := len(harness.stream.items()); items != 3 || len(written) != 4 {
+		t.Fatalf("한 주기에 끊긴 항목과 이어지는 항목 둘: 항목 %d개(처음 하나 포함) · 파일 쓰기 %d번", items, len(written))
+	}
+	cut, rest := decodeTrafficBody(t, harness.item(1)), decodeTrafficBody(t, harness.item(2))
+	if len(cut.Missing) != 0 || strings.Join(rest.Missing, ",") != nginx+":time_reversal" {
+		t.Fatalf("끊긴 항목에는 역전을 싣지 않고 이어지는 항목에 한 번 싣는다: %v · %v", cut.Missing, rest.Missing)
+	}
+	if reversals := harness.collector.Health().TimeReversals; reversals != 1 {
+		t.Fatalf("한 역전은 수 하나(끊긴 항목에서는 세지 않는다): %d", reversals)
+	}
+	if position := written[1].Containers[0]; !position.Anchored || position.Position != cut.source(t, nginx).To || position.Position == (trafficPosition{dockerTimestamp(reversalAt(28 * time.Second)), 0}) {
+		t.Fatalf("끊긴 항목 뒤의 자리 = 끊긴 자리(until 아님) · anchored: %+v", position)
+	}
 	seen := map[string]int{}
 	var missing []string
 	for _, item := range harness.stream.items()[1:] {
@@ -335,5 +358,35 @@ func TestTimeReversalInAReplacedContainerReportsBoth(t *testing.T) {
 	container := harness.cursorFile().Containers[0]
 	if container.ID != trafficContainerID(nginx, 1) || container.Position != (trafficPosition{dockerTimestamp(reversalAt(58 * time.Second)), 0}) {
 		t.Fatalf("새 Id 로 바꾸고 자리 = until: %+v", container)
+	}
+}
+
+// 불변식 3 · 5 — 읽은 자리의 줄이 돌려져 사라졌고 남은 줄에서 역전을 만나면 돌림과 역전을 모두 드러낸다.
+func TestTimeReversalInARotatedLogReportsBoth(t *testing.T) {
+	defer failOnPanic(t)
+	harness := startedHarness(t, nginx)
+	harness.docker.writeRaw(nginx, reversalAt(5*time.Second), reversalLine("req-old", 0))
+	harness.advance(30 * time.Second)
+	harness.cycle() // 자리 = 5초의 줄(anchored)
+	harness.docker.rotate(nginx, trafficWallStart.Add(20*time.Second))
+	harness.docker.writeRaw(nginx, reversalAt(40*time.Second), reversalLine("req-before", 1))
+	harness.docker.writeRaw(nginx, reversalAt(35*time.Second), reversalLine("req-reversed", 2))
+	harness.advance(30 * time.Second)
+	harness.cycle()
+	body := decodeTrafficBody(t, harness.item(2))
+	if strings.Join(body.Missing, ",") != nginx+":rotated,"+nginx+":time_reversal" || strings.Join(requestIDs(t, harness.item(2)), ",") != "req-before" {
+		t.Fatalf("rotated 와 time_reversal 을 모두 싣는다: %v · %v", body.Missing, requestIDs(t, harness.item(2)))
+	}
+	if reversals := harness.collector.Health().TimeReversals; reversals != 1 {
+		t.Fatalf("헬스 time_reversals 가 하나 는다: %d", reversals)
+	}
+	container := harness.cursorFile().Containers[0]
+	if container.Anchored || container.Position != (trafficPosition{dockerTimestamp(reversalAt(58 * time.Second)), 0}) {
+		t.Fatalf("자리 = until · anchored 아님: %+v", container)
+	}
+	harness.advance(30 * time.Second)
+	harness.cycle()
+	if next := decodeTrafficBody(t, harness.item(3)); len(next.Missing) != 0 {
+		t.Fatalf("다음 주기가 빈 응답이어도 헛 rotated 를 내지 않는다: %v", next.Missing)
 	}
 }
