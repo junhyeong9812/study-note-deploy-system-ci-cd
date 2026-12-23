@@ -1321,8 +1321,18 @@ func utf16Length(text string) int {
 	return length
 }
 
+// trafficHealthCallersByService — 불린 서비스 → 더 인정하는 호출자 → 그 쌍의 헬스 경로(서비스의 헬스 경로 전부가 아니라 쌍마다 하나).
+var trafficHealthCallersByService = map[string]map[string]string{
+	"llm-wrapper": {"backend": "/health", "admin": "/health"},
+	"observe":     {"admin": "/health"},
+	"backend":     {"admin": "/api/health/dependencies"},
+	"alert":       {"admin": "/health", "front": "/health"},
+	"ci-master":   {"admin": "/health"},
+}
+
 // classifyTrafficRequest — 규약 §3.6 의 갈래: health → stream → request(표에 없는 서비스는 request).
-// health 의 호출자 조건은 alert · ci-agent 이거나 loopback(compose 의 헬스 확인이 컨테이너 안에서 ci-cd 앱을 머리글 없이 부른다).
+// health 의 호출자 조건은 alert · ci-agent 이거나 loopback(compose 의 헬스 확인이 컨테이너 안에서 ci-cd 앱을 머리글 없이 부른다)이거나,
+// trafficHealthCallersByService 의 (부른 쪽 · 불린 서비스 · 경로) 쌍과 정확히 같음.
 func classifyTrafficRequest(record *trafficAccessRecord) string {
 	if (trafficHealthCallers[record.caller] || record.loopback) && (record.method == "GET" || record.method == "HEAD") {
 		for _, path := range trafficHealthPaths[record.service] {
@@ -1330,6 +1340,9 @@ func classifyTrafficRequest(record *trafficAccessRecord) string {
 				return "health"
 			}
 		}
+	}
+	if path, found := trafficHealthCallersByService[record.service][record.caller]; found && record.path == path && (record.method == "GET" || record.method == "HEAD") {
+		return "health"
 	}
 	for _, route := range trafficStreamRoutes[record.service] {
 		if route == record.method+" "+record.path {
