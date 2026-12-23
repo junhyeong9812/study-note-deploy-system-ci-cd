@@ -1032,8 +1032,15 @@ func (collector *TrafficCollector) readContainer(ctx context.Context, container 
 	var skipped []trafficFrame
 	var frame trafficFrame
 	var readErr error
+	replayed := false
 	for {
 		frame, readErr = frames.next()
+		if anchored && len(skipped) == 0 && errors.Is(readErr, errTrafficTimeReversal) {
+			// 자리의 줄보다 앞에 온 이른 줄 — 이미 읽었다. 도커는 보이지 않는 표준 오류의 줄로도 since 를 풀어 자리보다 이른 줄부터 줄 수 있다.
+			// 상한에 세지 않는다(세면 다시 온 줄이 상한보다 많을 때 같은 자리에서 맴돈다) — 읽기 기한이 막는다
+			replayed = true
+			continue
+		}
 		if readErr != nil || frame.nanoseconds != position.nanoseconds || int64(len(skipped)) >= position.skip {
 			break
 		}
@@ -1041,6 +1048,9 @@ func (collector *TrafficCollector) readContainer(ctx context.Context, container 
 	}
 	if trafficReadFailed(readErr) {
 		return result, readErr
+	}
+	if replayed && len(skipped) == 0 { // 자리의 줄이 없다(돌려졌다) — 이른 줄은 읽은 줄이 아니라 거꾸로 간 줄이다
+		readErr = errTrafficTimeReversal
 	}
 	fewer := int64(len(skipped)) < position.skip
 	sawFrame := len(skipped) > 0 || !errors.Is(readErr, io.EOF)

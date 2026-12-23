@@ -7,7 +7,8 @@ package agent
 //   - GET /containers/{Id}/logs — **Id 로만**(이름으로 부르면 404 — 수집기가 이름 → Id 를 먼저 확인하는지 본다).
 //     stdout=1 · stderr=0 · timestamps=1 이 아니면 400. since · until 은 `초.9자리`만(아니면 500 — 실제는 RFC3339 에 500) · 경계를 포함(≥ · ≤).
 //     고르는 법은 moby 의 forwarder.Do(daemon/logger/loggerutils/logfile.go — v28 · v29 같음)와 같다: since 이상인 첫 줄 뒤로는 since 로
-//     거르지 않고(시각이 거꾸로 간 줄도 준다) · until 보다 늦은 줄을 만나면 거기서 멈춘다(dockerLogsRange).
+//     거르지 않고(시각이 거꾸로 간 줄도 준다) · until 보다 늦은 줄을 만나면 거기서 멈춘다(dockerLogsRange). 두 판정은 표준 오류의 줄까지 모든 줄로 하고,
+//     흐름은 그 뒤에 고른다(moby 의 daemon/server/httputils/logstream/logstream.go 의 Write) — 표준 출력만 받아도 보이지 않는 표준 오류의 줄이 since 를 푼다.
 //     응답은 8바이트 머리([흐름 1, 0, 0, 0, 길이 빅엔디언]) + `<RFC3339 9자리>Z <내용>` 의 프레임. 16KB(16384바이트)를 넘는 줄은 같은 시각의
 //     16KB 조각들로(마지막 조각만 줄바꿈). 흘려 보낸다(프레임마다 Flush) — 부른 쪽이 끊으면 거기서 멈추고 쓴 프레임 수를 남긴다.
 //   - 지정한 동작: 상태(404 · 500 · 501) · 붙잡기(부른 쪽이 끊을 때까지) · 머리가 깨진 프레임 · 프레임 가운데서 끊김.
@@ -81,6 +82,7 @@ func (line accessLine) with(change func(line *accessLine)) accessLine {
 type fakeLogLine struct {
 	at      int64  // 도커 시각(epoch 나노초)
 	content string // 줄의 내용(줄바꿈 포함 여부는 그대로 — 끝에 줄바꿈이 없으면 덜 온 줄)
+	stderr  bool   // 표준 오류의 줄 — since · until 의 판정에는 들고 응답에는 나가지 않는다
 }
 
 type fakeLogContainer struct {
@@ -152,6 +154,13 @@ func (docker *fakeLogDocker) writeRaw(name string, atNanoseconds int64, content 
 	defer docker.mutex.Unlock()
 	container := docker.byName(name)
 	container.lines = append(container.lines, fakeLogLine{at: atNanoseconds, content: content})
+}
+
+// writeStderr — 표준 오류의 줄(응답에는 보이지 않는다).
+func (docker *fakeLogDocker) writeStderr(name string, atNanoseconds int64, content string) {
+	docker.set(name, func(container *fakeLogContainer) {
+		container.lines = append(container.lines, fakeLogLine{at: atNanoseconds, content: content, stderr: true})
+	})
 }
 
 func (docker *fakeLogDocker) set(name string, change func(container *fakeLogContainer)) {
@@ -353,7 +362,9 @@ func dockerLogsRange(lines []fakeLogLine, since, until int64) []fakeLogLine {
 		if line.at > until {
 			break
 		}
-		chosen = append(chosen, line)
+		if !line.stderr { // 흐름은 since · until 의 판정 뒤에 고른다
+			chosen = append(chosen, line)
+		}
 	}
 	return chosen
 }

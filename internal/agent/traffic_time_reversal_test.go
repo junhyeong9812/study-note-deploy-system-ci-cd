@@ -516,3 +516,74 @@ func TestClockBehindThenTimeReversalAfterTheNineHoursPass(t *testing.T) {
 		t.Fatalf("clock_behind 2 · time_reversals 1: %d · %d", health.ClockBehind, health.TimeReversals)
 	}
 }
+
+// 표준 오류의 줄이 since 를 풀어 읽은 자리보다 이른 줄부터 다시 와도, 자리의 줄을 만나기 전의 줄은 이미 읽은 줄이다 — 역전도 돌림도 아니다.
+func TestReplayedLinesBeforeTheAnchoredPositionAreNotATimeReversal(t *testing.T) {
+	defer failOnPanic(t)
+	harness := startedHarness(t, nginx)
+	harness.docker.writeRaw(nginx, reversalAt(10*time.Second), reversalLine("req-y", 0))
+	harness.docker.writeStderr(nginx, reversalAt(11500*time.Millisecond), "stderr\n") // 이 뒤 시계가 1초 뒤로
+	harness.docker.writeRaw(nginx, reversalAt(11*time.Second), reversalLine("req-c1", 1))
+	harness.docker.writeRaw(nginx, reversalAt(11300*time.Millisecond), reversalLine("req-c2", 2))
+	harness.advance(30 * time.Second)
+	harness.cycle() // 자리 = (11.3초, 1) · anchored
+	harness.docker.writeRaw(nginx, reversalAt(40*time.Second), reversalLine("req-next", 3))
+	harness.advance(30 * time.Second)
+	harness.cycle() // 응답 = c1 · c2 · next
+	second := decodeTrafficBody(t, harness.item(2))
+	if len(second.Missing) != 0 || strings.Join(requestIDs(t, harness.item(2)), ",") != "req-next" {
+		t.Fatalf("이미 읽은 줄은 건너뛰고 새 줄만: %v · %v", second.Missing, requestIDs(t, harness.item(2)))
+	}
+	if lines, reversals := totalLines(t, harness.stream.items()), harness.collector.Health().TimeReversals; lines != 4 || reversals != 0 {
+		t.Fatalf("줄마다 한 번 · 역전 없음: lines %d · time_reversals %d", lines, reversals)
+	}
+}
+
+// 다시 온 줄이 프레임 상한(5,000)보다 많아도 같은 자리에서 맴돌지 않는다.
+func TestReplayedLinesBeyondTheFrameLimitDoNotStallThePosition(t *testing.T) {
+	defer failOnPanic(t)
+	harness := startedHarness(t, nginx)
+	harness.docker.writeStderr(nginx, reversalAt(20*time.Second), "stderr\n")
+	harness.docker.write(nginx, trafficWallStart.Add(10*time.Second), accessLines(6000, lineBaseMillis, nil)...) // 10초 ~ 10.006초
+	harness.advance(30 * time.Second)
+	harness.cycle() // 5,000 + 1,000
+	harness.docker.writeRaw(nginx, reversalAt(40*time.Second), reversalLine("req-next", 0))
+	harness.advance(30 * time.Second)
+	harness.cycle() // 6,000번째 줄 앞의 5,999줄이 다시 온다
+	for _, item := range harness.stream.items()[1:] {
+		if missing := decodeTrafficBody(t, item).Missing; len(missing) != 0 {
+			t.Fatalf("다시 온 줄은 역전도 돌림도 아니다: %v", missing)
+		}
+	}
+	if lines := totalLines(t, harness.stream.items()); lines != 6001 {
+		t.Fatalf("줄마다 한 번: %d", lines)
+	}
+}
+
+// 자리의 줄이 돌려져 사라졌으면 이른 줄은 이미 읽은 줄이 아니다 — 돌림과 역전을 모두 드러내고 until 로 옮긴다.
+func TestReplayWithoutThePositionLineIsRotation(t *testing.T) {
+	for name, later := range map[string]bool{"이른 줄만 남음": false, "뒤에 더 늦은 줄이 있음": true} {
+		t.Run(name, func(t *testing.T) {
+			defer failOnPanic(t)
+			harness := startedHarness(t, nginx)
+			harness.docker.writeRaw(nginx, reversalAt(20*time.Second), reversalLine("req-position", 0))
+			harness.advance(30 * time.Second)
+			harness.cycle()
+			harness.docker.set(nginx, func(container *fakeLogContainer) { container.lines = nil })
+			harness.docker.writeStderr(nginx, reversalAt(25*time.Second), "stderr\n")
+			harness.docker.writeRaw(nginx, reversalAt(18*time.Second), reversalLine("req-early", 1))
+			if later {
+				harness.docker.writeRaw(nginx, reversalAt(40*time.Second), reversalLine("req-later", 2))
+			}
+			harness.advance(30 * time.Second)
+			harness.cycle()
+			body := decodeTrafficBody(t, harness.item(2))
+			if strings.Join(body.Missing, ",") != nginx+":rotated,"+nginx+":time_reversal" || body.source(t, nginx).Lines != 0 {
+				t.Fatalf("돌림과 역전을 모두 드러낸다: %v · %+v", body.Missing, body.Sources)
+			}
+			if position := cursorPosition(t, harness, nginx); position != (trafficPosition{dockerTimestamp(reversalAt(58 * time.Second)), 0}) {
+				t.Fatalf("자리 = 그 주기의 until: %+v", position)
+			}
+		})
+	}
+}

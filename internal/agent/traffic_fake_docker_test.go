@@ -112,3 +112,18 @@ func TestFakeDockerGivesNothingWhenTheFirstLineAtOrAfterSinceIsAfterUntil(t *tes
 		t.Fatalf("since 이상인 첫 줄이 until 뒤면 빈 응답: %v", frames)
 	}
 }
+
+func TestFakeDockerJudgesSinceAndUntilByStderrLinesToo(t *testing.T) {
+	defer failOnPanic(t)
+	docker := newFakeLogDocker(t)
+	docker.add(nginx)
+	second := func(offset int) int64 { return trafficWallStart.Add(time.Duration(offset) * time.Second).UnixNano() }
+	docker.writeStderr(nginx, second(12), "stderr-opens-since\n") // since 이상인 첫 줄 — 보이지 않는다
+	docker.writeRaw(nginx, second(8), "before-since\n")           // since 앞이지만 첫 줄 뒤 — 준다
+	docker.writeStderr(nginx, second(30), "stderr-after-until\n") // 여기서 멈춘다 — 보이지 않는다
+	docker.writeRaw(nginx, second(15), "after-stop\n")
+	frames := fakeDockerFrameTimes(t, docker, nginx, second(10), second(20))
+	if want := dockerTimestamp(second(8)) + " before-since"; strings.Join(frames, "|") != want {
+		t.Fatalf("since · until 은 표준 오류의 줄로도 판정하고 응답에는 표준 출력만: %v, 기대 %s", frames, want)
+	}
+}
