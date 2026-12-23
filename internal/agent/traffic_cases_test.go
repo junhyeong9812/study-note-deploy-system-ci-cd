@@ -12,7 +12,8 @@ package agent
 //   - unreadable: Id 확인의 404 · 오류 · /logs 의 404 · 500 · 501 · 기한 · 머리가 깨진 프레임(흐름이 1 이 아니거나 둘째~넷째 바이트가 0 이 아님) ·
 //     프레임 가운데서 끊김 · 시각을 읽을 수 없는 프레임 → 그 항목에서 그 컨테이너를 빼고(sources 에 없음) 자리를 움직이지 않는다 · <이름>:unreadable.
 //   - clock_behind: 자리의 시각이 지금 − 2초보다 뒤면 읽지 않는다(sources 에 없음 · 자리 그대로) · <이름>:clock_behind · 헬스 clock_behind 를 센다.
-//   - 받은 프레임의 시각이 앞 프레임보다 작으면 그 주기 그 컨테이너는 unreadable · 헬스 time_reversals 를 센다.
+//   - 받은 프레임의 시각이 앞 프레임보다 작으면 그 주기 그 컨테이너는 time_reversal(unreadable 아님) · 헬스 time_reversals 를 센다 ·
+//     그 앞의 줄은 싣고 읽은 자리를 그 주기의 until 로 옮긴다(자세한 계약 = traffic_time_reversal_test.go).
 //   - at = 그 항목의 범위를 다 읽은 때(마지막 읽기를 마친 뒤 · body 를 만들기 직전)의 벽시계 epoch ms.
 
 import (
@@ -183,7 +184,7 @@ func TestClockBehindSkipsTheContainer(t *testing.T) {
 	}
 }
 
-func TestFrameTimestampGoingBackwardsMakesItUnreadable(t *testing.T) {
+func TestFrameTimestampGoingBackwardsIsReportedAsTimeReversal(t *testing.T) {
 	defer failOnPanic(t)
 	harness := startedHarness(t, nginx)
 	harness.docker.writeRaw(nginx, trafficWallStart.Add(6*time.Second).UnixNano(), accessLines(1, lineBaseMillis, nil)[0]+"\n")
@@ -191,8 +192,8 @@ func TestFrameTimestampGoingBackwardsMakesItUnreadable(t *testing.T) {
 	harness.advance(30 * time.Second)
 	harness.cycle()
 	body := decodeTrafficBody(t, harness.item(1))
-	if strings.Join(body.Missing, ",") != nginx+":unreadable" || harness.collector.Health().TimeReversals != 1 {
-		t.Fatalf("받은 프레임의 시각이 뒤로 가면 그 주기는 unreadable · 헬스에 센다: %v %d", body.Missing, harness.collector.Health().TimeReversals)
+	if strings.Join(body.Missing, ",") != nginx+":time_reversal" || harness.collector.Health().TimeReversals != 1 {
+		t.Fatalf("받은 프레임의 시각이 뒤로 가면 그 주기는 time_reversal · 헬스에 센다: %v %d", body.Missing, harness.collector.Health().TimeReversals)
 	}
 }
 

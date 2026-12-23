@@ -80,12 +80,13 @@ const (
 
 // 컨테이너의 상태(헬스 · missing 의 이유).
 const (
-	trafficStateOK          = "ok"
-	trafficStateReplaced    = "replaced"
-	trafficStateRotated     = "rotated"
-	trafficStateUnreadable  = "unreadable"
-	trafficStateCursorLost  = "cursor_lost"
-	trafficStateClockBehind = "clock_behind"
+	trafficStateOK           = "ok"
+	trafficStateReplaced     = "replaced"
+	trafficStateRotated      = "rotated"
+	trafficStateUnreadable   = "unreadable"
+	trafficStateCursorLost   = "cursor_lost"
+	trafficStateClockBehind  = "clock_behind"
+	trafficStateTimeReversal = "time_reversal" // 로그의 시각이 거꾸로 갔다 — 그 앞까지 싣고 자리를 until 로 옮겼다(그 사이의 줄은 잃는다)
 )
 
 var (
@@ -156,7 +157,7 @@ func trafficDisabledReason(settings TrafficSettings) string {
 // TrafficContainerHealth — 헬스의 컨테이너 하나.
 type TrafficContainerHealth struct {
 	Name     string  `json:"name"`
-	State    *string `json:"state"` // ok · replaced · rotated · unreadable · cursor_lost · clock_behind — 아직 읽지 않았으면 null
+	State    *string `json:"state"` // ok · replaced · rotated · unreadable · cursor_lost · clock_behind · time_reversal — 아직 읽지 않았으면 null
 	Lines    int64   `json:"lines"`
 	Unparsed int64   `json:"unparsed"`
 	Ignored  int64   `json:"ignored"`
@@ -704,6 +705,7 @@ func (collector *TrafficCollector) buildAndSend(parent, cycleContext context.Con
 	until := collector.wallNow().Add(-trafficUntilLag).UnixNano()
 	builder := newTrafficEntryBuilder()
 	segmentCut := false
+	var reversed []string // 이 항목에 역전을 실은 컨테이너 — 상태 · 수 · 로그는 파일에 적은 뒤에 확정한다
 	for index := range collector.cursor.containers {
 		container := collector.cursor.containers[index]
 		if collector.lostContainers[container.name] {
@@ -728,12 +730,7 @@ func (collector *TrafficCollector) buildAndSend(parent, cycleContext context.Con
 				continue
 			}
 			builder.missing = append(builder.missing, container.name+":"+trafficStateUnreadable)
-			reversed := errors.Is(err, errTrafficTimeReversal)
-			collector.noteContainerState(container.name, trafficStateUnreadable, func(health *TrafficHealth) {
-				if reversed {
-					health.TimeReversals++
-				}
-			})
+			collector.noteContainerState(container.name, trafficStateUnreadable, nil)
 			continue
 		}
 		state := trafficStateOK
@@ -747,10 +744,14 @@ func (collector *TrafficCollector) buildAndSend(parent, cycleContext context.Con
 			builder.missing = append(builder.missing, container.name+":"+trafficStateRotated)
 			collector.logf(fmt.Sprintf("traffic container %s rotated — lines may be lost", container.name), "warning")
 		}
-		collector.noteContainerState(container.name, state, nil)
 		if builder.addRead(container, result) {
-			segmentCut = true
+			segmentCut = true // 끊긴 자리부터 잇는 항목이 역전을 다시 만난다 — 역전은 그때 한 번 싣는다
+		} else if result.reversed {
+			builder.missing = append(builder.missing, container.name+":"+trafficStateTimeReversal)
+			reversed = append(reversed, container.name)
+			continue
 		}
+		collector.noteContainerState(container.name, state, nil)
 		more = more || result.more || segmentCut
 	}
 	at := collector.wallNow().UnixMilli()
@@ -773,6 +774,10 @@ func (collector *TrafficCollector) buildAndSend(parent, cycleContext context.Con
 	if collector.saveCursor() != nil { // 적지 못한 항목은 보내지 않는다 — 다음 주기가 같은 자리부터 다시 정한다
 		collector.cursor.last = previous
 		return false, false
+	}
+	for _, name := range reversed { // 적지 못했으면 다음 주기가 같은 역전을 다시 만난다 — 적은 것만 확정한다
+		collector.noteContainerState(name, trafficStateTimeReversal, func(health *TrafficHealth) { health.TimeReversals++ })
+		collector.logf(fmt.Sprintf("traffic container %s time reversal — lines may be lost", name), "warning")
 	}
 	collector.lostContainers = nil
 	collector.pendingDeltas, collector.pendingFilter = builder.counts, builder.filtered
@@ -850,6 +855,7 @@ type trafficRead struct {
 	to                logPosition
 	anchored          bool
 	more              bool // 상한에서 멈췄다 — 이어 읽을 것이 남았다
+	reversed          bool // 시각이 거꾸로 간 프레임을 만났다 — units 는 그 앞까지 · to 는 (until, 0), 센 줄의 시각이 until 이면 (until + 1ns, 0)
 }
 
 type trafficFrame struct {
@@ -867,7 +873,7 @@ type trafficFrameReader struct {
 
 var errTrafficReadLimit = errors.New("traffic: read limit reached")
 
-// next — 프레임 하나. 끝이면 io.EOF. 상한에 닿으면 그 프레임을 읽어 돌려주되 errTrafficReadLimit 와 함께(범위에 넣지 않는다).
+// next — 프레임 하나. 끝이면 io.EOF. 시각이 앞 프레임(처음에는 읽은 자리)보다 이르면 errTrafficTimeReversal. 상한에 닿으면 그 프레임을 읽어 돌려주되 errTrafficReadLimit 와 함께(범위에 넣지 않는다).
 func (frames *trafficFrameReader) next() (trafficFrame, error) {
 	header := make([]byte, 8)
 	if _, err := io.ReadFull(frames.reader, header); err != nil {
@@ -997,6 +1003,9 @@ func (assembler *trafficLineAssembler) closeGroup() {
 }
 
 // readContainer — 컨테이너 하나를 읽은 자리부터 until 까지 읽는다. 오류면 그 컨테이너는 unreadable(자리 그대로).
+// 시각이 거꾸로 간 프레임을 만나면 오류가 아니다: 그 앞까지의 줄을 돌려주고 다음 자리를 (until, 0) · anchored 아님으로 둔다(reversed).
+// 자리를 그대로 두면 도커가 같은 줄을 다시 줘 다음 주기도 같은 곳에서 멈춘다. 역전부터 until 까지의 줄은 잃는다.
+// 이미 센 줄의 시각이 until 과 같을 때만 (until + 1ns, 0) 으로 둔다 — 같은 줄과 같은 역전을 다시 세지 않는다.
 func (collector *TrafficCollector) readContainer(ctx context.Context, container trafficCursorContainerState, until int64) (trafficRead, error) {
 	result := trafficRead{}
 	id, err := collector.inspectContainerID(ctx, container.name)
@@ -1023,26 +1032,36 @@ func (collector *TrafficCollector) readContainer(ctx context.Context, container 
 	var skipped []trafficFrame
 	var frame trafficFrame
 	var readErr error
+	replayed := false
 	for {
 		frame, readErr = frames.next()
+		if anchored && len(skipped) == 0 && errors.Is(readErr, errTrafficTimeReversal) {
+			// 자리의 줄보다 앞에 온 이른 줄 — 이미 읽었다. 도커는 보이지 않는 표준 오류의 줄로도 since 를 풀어 자리보다 이른 줄부터 줄 수 있다.
+			// 상한에 세지 않는다(세면 다시 온 줄이 상한보다 많을 때 같은 자리에서 맴돈다) — 읽기 기한이 막는다
+			replayed = true
+			continue
+		}
 		if readErr != nil || frame.nanoseconds != position.nanoseconds || int64(len(skipped)) >= position.skip {
 			break
 		}
 		skipped = append(skipped, frame)
 	}
-	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, errTrafficReadLimit) {
+	if trafficReadFailed(readErr) {
 		return result, readErr
 	}
+	if replayed && len(skipped) == 0 { // 자리의 줄이 없다(돌려졌다) — 이른 줄은 읽은 줄이 아니라 거꾸로 간 줄이다
+		readErr = errTrafficTimeReversal
+	}
 	fewer := int64(len(skipped)) < position.skip
-	sawFrame := len(skipped) > 0 || readErr == nil || errors.Is(readErr, errTrafficReadLimit)
+	sawFrame := len(skipped) > 0 || !errors.Is(readErr, io.EOF)
 	switch {
 	case anchored && !sawFrame: // 빈 응답인데 자리가 실제로 읽은 줄이다 — 다 돌려졌다
 		result.rotated, anchored = true, false
 	case anchored && (fewer || (len(skipped) == 0 && frame.nanoseconds > position.nanoseconds)):
 		result.rotated = true
 		first := frame.nanoseconds
-		if len(skipped) > 0 {
-			first = skipped[0].nanoseconds
+		if len(skipped) > 0 || errors.Is(readErr, errTrafficTimeReversal) { // 역전이면 frame 은 범위에 들지 않는다
+			first = position.nanoseconds
 		}
 		result.from = logPosition{nanoseconds: first}
 		for _, again := range skipped { // 받은 프레임을 처음부터 다 센다
@@ -1072,8 +1091,13 @@ func (collector *TrafficCollector) readContainer(ctx context.Context, container 
 		}
 		frame, readErr = frames.next()
 	}
-	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, errTrafficReadLimit) {
+	if trafficReadFailed(readErr) {
 		return result, readErr
+	}
+	result.reversed = errors.Is(readErr, errTrafficTimeReversal)
+	if result.reversed {
+		assembler.closeGroup() // 시각이 다른 프레임이 왔다 — 앞 묶음은 끝났다
+		delete(collector.incomplete, container.name)
 	}
 	if !limited && errors.Is(readErr, io.EOF) {
 		if assembler.hasPending { // 마지막 줄이 줄바꿈 없이 끝났다 — 뒤가 아직 오지 않았을 수 있다
@@ -1095,7 +1119,19 @@ func (collector *TrafficCollector) readContainer(ctx context.Context, container 
 	if count := len(assembler.units); count > 0 {
 		result.to, result.anchored = assembler.units[count-1].end, true
 	}
+	if result.reversed {
+		next := until
+		if assembler.groupTime == until { // 마지막으로 읽은 묶음의 시각 — since 는 같은 시각을 포함하므로 그 줄과 뒤의 거꾸로 간 줄을 다시 받지 않게 한다
+			next++
+		}
+		result.to, result.anchored = logPosition{nanoseconds: next}, false // anchored 면 다음 주기가 헛 rotated 를 낸다
+	}
 	return result, nil
+}
+
+// trafficReadFailed — 읽기를 멈춘 까닭이 실패인가(끝 · 상한 · 시각의 역전은 실패가 아니다).
+func trafficReadFailed(err error) bool {
+	return err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, errTrafficReadLimit) && !errors.Is(err, errTrafficTimeReversal)
 }
 
 // ===== 줄 → 수 =====
@@ -1485,7 +1521,7 @@ func (builder *trafficEntryBuilder) addRead(container trafficCursorContainerStat
 				if index == 0 {
 					to, anchored = read.from, container.anchored && !read.replaced && !read.rotated
 				} else {
-					to = read.units[index-1].end
+					to, anchored = read.units[index-1].end, true // 실제로 읽은 줄의 자리(역전을 만난 읽기의 to 는 anchored 가 아니다)
 				}
 				break
 			}
