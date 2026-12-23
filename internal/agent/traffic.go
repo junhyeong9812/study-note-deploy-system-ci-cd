@@ -705,7 +705,7 @@ func (collector *TrafficCollector) buildAndSend(parent, cycleContext context.Con
 	until := collector.wallNow().Add(-trafficUntilLag).UnixNano()
 	builder := newTrafficEntryBuilder()
 	segmentCut := false
-	timeReversals := int64(0)
+	var reversed []string // 이 항목에 역전을 실은 컨테이너 — 상태 · 수 · 로그는 파일에 적은 뒤에 확정한다
 	for index := range collector.cursor.containers {
 		container := collector.cursor.containers[index]
 		if collector.lostContainers[container.name] {
@@ -747,9 +747,9 @@ func (collector *TrafficCollector) buildAndSend(parent, cycleContext context.Con
 		if builder.addRead(container, result) {
 			segmentCut = true // 끊긴 자리부터 잇는 항목이 역전을 다시 만난다 — 역전은 그때 한 번 싣는다
 		} else if result.reversed {
-			state = trafficStateTimeReversal
 			builder.missing = append(builder.missing, container.name+":"+trafficStateTimeReversal)
-			timeReversals++
+			reversed = append(reversed, container.name)
+			continue
 		}
 		collector.noteContainerState(container.name, state, nil)
 		more = more || result.more || segmentCut
@@ -775,9 +775,10 @@ func (collector *TrafficCollector) buildAndSend(parent, cycleContext context.Con
 		collector.cursor.last = previous
 		return false, false
 	}
-	collector.mutex.Lock()
-	collector.health.TimeReversals += timeReversals // 적은 뒤에 센다 — 적지 못하면 다음 주기가 같은 역전을 다시 만난다
-	collector.mutex.Unlock()
+	for _, name := range reversed { // 적지 못했으면 다음 주기가 같은 역전을 다시 만난다 — 적은 것만 확정한다
+		collector.noteContainerState(name, trafficStateTimeReversal, func(health *TrafficHealth) { health.TimeReversals++ })
+		collector.logf(fmt.Sprintf("traffic container %s time reversal — lines may be lost", name), "warning")
+	}
 	collector.lostContainers = nil
 	collector.pendingDeltas, collector.pendingFilter = builder.counts, builder.filtered
 	collector.publishCursorHealth()
@@ -1049,7 +1050,7 @@ func (collector *TrafficCollector) readContainer(ctx context.Context, container 
 	case anchored && (fewer || (len(skipped) == 0 && frame.nanoseconds > position.nanoseconds)):
 		result.rotated = true
 		first := frame.nanoseconds
-		if len(skipped) > 0 || errors.Is(readErr, errTrafficTimeReversal) { // 역전이면 frame 이 비어 있다
+		if len(skipped) > 0 || errors.Is(readErr, errTrafficTimeReversal) { // 역전이면 frame 은 범위에 들지 않는다
 			first = position.nanoseconds
 		}
 		result.from = logPosition{nanoseconds: first}
