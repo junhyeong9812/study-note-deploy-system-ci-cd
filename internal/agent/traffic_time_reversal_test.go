@@ -16,6 +16,7 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
 	"sort"
 	"strings"
 	"testing"
@@ -388,5 +389,30 @@ func TestTimeReversalInARotatedLogReportsBoth(t *testing.T) {
 	harness.cycle()
 	if next := decodeTrafficBody(t, harness.item(3)); len(next.Missing) != 0 {
 		t.Fatalf("다음 주기가 빈 응답이어도 헛 rotated 를 내지 않는다: %v", next.Missing)
+	}
+}
+
+// 불변식 3 — 읽은 자리 파일에 적지 못한 주기는 같은 역전을 다시 만난다. 적은 항목에 실린 역전만 한 번 센다.
+func TestTimeReversalIsCountedOnlyAfterTheCursorIsWritten(t *testing.T) {
+	defer failOnPanic(t)
+	harness := startedHarness(t, nginx)
+	harness.docker.writeRaw(nginx, reversalAt(5*time.Second), reversalLine("req-before", 0))
+	harness.docker.writeRaw(nginx, reversalAt(3*time.Second), reversalLine("req-reversed", 1))
+	harness.setCursorWriteFault(func([]byte) error { return errors.New("디스크가 찼다") })
+	for range 3 {
+		harness.advance(30 * time.Second)
+		harness.cycle()
+	}
+	if health := harness.collector.Health(); health.TimeReversals != 0 || health.CursorWriteFailures != 3 {
+		t.Fatalf("적지 못한 주기의 역전은 세지 않는다: time_reversals %d · cursor_write_failures %d", health.TimeReversals, health.CursorWriteFailures)
+	}
+	harness.setCursorWriteFault(nil)
+	harness.advance(30 * time.Second)
+	harness.cycle()
+	if reversals := harness.collector.Health().TimeReversals; reversals != 1 {
+		t.Fatalf("쓰기가 돌아오면 그 역전을 한 번 센다: %d", reversals)
+	}
+	if lines := totalLines(t, harness.stream.items()); lines != 1 || strings.Join(decodeTrafficBody(t, harness.item(1)).Missing, ",") != nginx+":time_reversal" {
+		t.Fatalf("역전 앞의 줄은 한 번 · 역전은 그 항목에 드러난다: lines %d · %v", lines, decodeTrafficBody(t, harness.item(1)).Missing)
 	}
 }
